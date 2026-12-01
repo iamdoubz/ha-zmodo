@@ -750,7 +750,9 @@ class LiveHub:
         self.active_source = "local"
         self.sessions_opened += 1
         self._muxer.new_source()
-        self._muxer.set_audio(False)  # ponytail: LAN reader is video-only until audio is probed
+        # Start video-only; the muxer turns its audio track on when (and if) the
+        # camera actually sends an audio frame in response to the mic-on request.
+        self._muxer.set_audio(False)
         self._gop.clear()
 
         def _remember_key(key: str) -> None:
@@ -761,6 +763,7 @@ class LiveHub:
             self.aes_key,
             stream_op=self.local_op,
             on_key=_remember_key,
+            request_audio=True,
         )
         try:
             await self._consume(frames.__anext__)
@@ -862,6 +865,10 @@ class LiveHub:
             if frame is None:
                 continue
             if not frame.is_video:  # audio: buffered by the muxer, sent with video
+                # Enable the audio track lazily on the first audio frame, so a
+                # LAN stream whose mic request was ignored stays clean video.
+                if not self._muxer.audio:
+                    self._muxer.set_audio(True)
                 self._muxer.mux_tags(frame)
                 continue
             self._got_frames = True

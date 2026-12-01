@@ -261,10 +261,34 @@ Everything your model's values can be diffed against lives in
 | Start SD mainstream (480p) | `0x9002` |
 | Media header | 32 bytes; `00dc` keyframe / `01dc` P-frame |
 | Keyframe crypto | AES-256-CBC, zero IV, first 256 bytes, ASCII-key |
+| Audio frame | 16-byte header; `01wb`; 160 B G.711 A-law (subheader `55 01 50 AA` = AES) |
+| Cmd frame magic | `0x9F55FFFF`, 20-byte header (msgid + length big-endian) |
+| Mic on/off | cmd msgid `0x791C`, payload `\x01` on / `\x00` off |
 
 HD mainstream (`0x5000`) and the SD substream (`0x90a2`) can run on two
 concurrent connections — that's how the integration serves HD and SD entities
 at the same time.
+
+### Local audio — implemented but unverified (future work)
+
+The mic/listen protocol above was recovered by decompiling `AppAmba33` (see the
+`zmodo-ftp` work area's `AUDIO_FINDINGS.md`), **not yet confirmed against
+hardware.** `stream_local(..., request_audio=True)` sends the mic-on cmd frame
+after start-video; the camera should then stream `01wb` audio on the same
+socket, which decodes through the existing cloud-audio path. If a camera ignores
+it, the stream stays video-only — no harm. Two ways to confirm it (either, when
+convenient):
+
+1. **Probe** — extend `tools/probe_local_stream.py` to send the mic-on frame
+   after start-video and count returned `01wb` frames. One command, against your
+   own camera, read-only except for the single documented mic message.
+2. **Capture** — on the camera's LAN (internet blocked so the app uses the LAN
+   path), capture `host <camera-ip> and port 8000` while pressing *listen* in the
+   Zmodo app, and diff the real mic frame against `build_cmd_frame`. Needs a
+   capture point that sees phone↔camera traffic (managed-switch SPAN, a Linux
+   Wi-Fi AP with client isolation off, or a travel router running `tcpdump`).
+
+Do **not** brute-force other cmd opcodes against a live camera.
 
 ---
 
