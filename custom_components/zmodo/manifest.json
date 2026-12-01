@@ -1,6 +1,9 @@
 {
   "domain": "zmodo",
   "name": "Zmodo",
+  "categories": [
+    "security_safety.cameras"
+  ],
   "codeowners": [
     "@iamdoubz"
   ],
