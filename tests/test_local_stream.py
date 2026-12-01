@@ -64,6 +64,14 @@ def _encrypt_keyframe(plaintext: bytes) -> bytes:
 # plaintext is recovered after decrypt. Must be >= 256 bytes and a /16 length.
 KEYFRAME_PLAIN = (b"\x00\x00\x01\x67" + b"\xAB" * 300)  # 304 bytes
 PFRAME_PLAIN = b"\x00\x00\x01\x41" + b"\xCD" * 100
+ALAW = bytes(range(0, 160))  # 160 bytes of G.711 A-law (20 ms @ 8 kHz)
+
+
+def _audio_frame(alaw: bytes = ALAW, ts: int = 0) -> bytes:
+    """A camera ``01wb`` audio frame (16-byte header + 4-byte subheader + 160 A-law)."""
+    header = L.TAG_AUDIO + struct.pack("<I", 164) + struct.pack("<Q", ts)
+    assert len(header) == L.AUDIO_HEADER_LEN
+    return header + b"\x00\x01\x50\x00" + alaw  # subheader != 55 01 50 AA = cleartext
 
 
 async def _fake_camera(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -87,10 +95,18 @@ async def _fake_camera(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
     # 3) start video (HD)
     op, _ = await read_frame()
     assert op == L.OP_START_HD, op
-    # ack control frame, then media: a control keepalive interleaved to exercise skip
-    writer.write(L.build_frame(L.OP_START_HD, b"\x00\x00\x00\x00"))
+    # 4) mic-on: a cmd/private-msg frame (magic 0x9F55FFFF, msgid 0x791C, payload 01)
+    cmd = await reader.readexactly(L.CMD_HEADER_LEN)
+    assert cmd[:4] == L._CMD_MAGIC_BYTES, cmd[:4].hex()
+    assert struct.unpack_from(">I", cmd, 8)[0] == L.MSG_MIC_SWITCH
+    (clen,) = struct.unpack_from(">I", cmd, 16)
+    cpayload = await reader.readexactly(clen)
+    assert cpayload == b"\x01", cpayload
+    # ack (cmd reply, msgid 0x7980), then media incl. an interleaved audio frame
+    writer.write(L.build_cmd_frame(0x7980, b"\x01"))
     writer.write(_video_frame(L.TAG_KEYFRAME, _encrypt_keyframe(KEYFRAME_PLAIN), ts=0))
     writer.write(L.build_frame(0x9999, b"keepalive"))  # control frame mid-stream
+    writer.write(_audio_frame(ts=20_000))
     writer.write(_video_frame(L.TAG_PFRAME, PFRAME_PLAIN, ts=100_000))
     await writer.drain()
     await asyncio.sleep(0.2)
@@ -104,12 +120,13 @@ async def main() -> None:
     got_key = []
     frames = []
     gen = L.stream_local(
-        "127.0.0.1", "", stream_op=L.OP_START_HD, port=port, on_key=got_key.append
+        "127.0.0.1", "", stream_op=L.OP_START_HD, port=port,
+        on_key=got_key.append, request_audio=True,
     )
     try:
         async for msg in gen:
-            frames.append(S.parse_frame(msg, got_key[0]))
-            if len(frames) == 2:
+            frames.append(S.parse_message(msg, got_key[0]))
+            if len(frames) == 3:
                 break
     finally:
         await gen.aclose()
@@ -118,18 +135,24 @@ async def main() -> None:
 
     # Key was auto-fetched over the session.
     assert got_key == [KEY], got_key
-    # Keyframe first, decrypted back to the original plaintext.
-    kf, pf = frames
+    # Keyframe, audio, P-frame; control + cmd-reply frames were skipped.
+    kf, au, pf = frames
     assert kf.is_keyframe and kf.tag == L.TAG_KEYFRAME
     assert kf.payload == KEYFRAME_PLAIN, "keyframe did not decrypt to plaintext"
     assert kf.camera_seconds == 16 * 3600 + 3 * 60 + 6
-    # P-frame passed through in the clear; control frame was skipped.
+    # Audio frame parsed as A-law, timestamp preserved.
+    assert au.tag == L.TAG_AUDIO and not au.is_video
+    assert au.payload == ALAW and au.timestamp_us == 20_000
+    # P-frame passed through in the clear.
     assert not pf.is_keyframe and pf.tag == L.TAG_PFRAME
     assert pf.payload == PFRAME_PLAIN
 
-    # build_frame structure sanity.
+    # Frame builders' structure sanity.
     f = L.build_frame(L.OP_START_SD)
     assert f == struct.pack("<I", L._MAGIC) + b"\x00\x00\x00\x00\x00\x00\x02\x90"
+    mic = L.build_cmd_frame(L.MSG_MIC_SWITCH, b"\x01")
+    assert mic == b"\xff\xff\x55\x9f" + b"\x00" * 4 + b"\x00\x00\x79\x1c" \
+        + b"\x00" * 4 + b"\x00\x00\x00\x01" + b"\x01"
     print("test_local_stream: OK")
 
 
