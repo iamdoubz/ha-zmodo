@@ -24,7 +24,6 @@ from .relay import (
     alert_media_loopback_url,
     alert_media_relay_path,
     find_live_hub,
-    local_host_for,
     relay_url,
 )
 
@@ -47,10 +46,7 @@ async def async_setup_entry(
     entities: list[Camera] = []
     for device in coordinator.data["devices"].values():
         entities.append(ZmodoCamera(coordinator, entry, device, "sd"))
-        # HD exists only over the LAN (no cloud HD), so add it only when a
-        # direct-LAN host is configured for this camera.
-        if local_host_for(hass, entry.entry_id, device["physical_id"]):
-            entities.append(ZmodoCamera(coordinator, entry, device, "hd"))
+        entities.append(ZmodoCamera(coordinator, entry, device, "hd"))
         entities.append(ZmodoAlertCamera(coordinator, entry, device))
     async_add_entities(entities)
 

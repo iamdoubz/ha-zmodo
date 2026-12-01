@@ -34,7 +34,7 @@ LOGIN_PLATFORM = "2"
 LOGIN_CLIENT = "1"          # iOS app sends client=1; web sends client=2
 LOGIN_LANGUAGE = "en"
 LOGIN_APP_VERSION = "5.0"   # app_version field sent by iOS app
-LOGIN_CLIENT_VERSION = "8.0.6"  # client_version sent in login/refresh (app 8.0.6, Oct 2026)
+LOGIN_CLIENT_VERSION = "8.2.10"  # current app version; sent in login/refresh and PTZ login
 
 # Config entry keys
 CONF_TOKEN = "token"

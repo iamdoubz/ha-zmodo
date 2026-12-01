@@ -1,21 +1,35 @@
 """Client for the new Zmodo platform API (user.zmodo.com).
 
 Zmodo moved the web client to a JSON API with JWT bearer auth in Oct 2026.
-Known endpoints (from browser DevTools on user.zmodo.com):
+Endpoints (captured from the web client, Dec 2026). Platform paths are under
+/api/platform and take ``Authorization: Bearer <access_token>``:
 
-  POST /api/platform/v1/auth/login     {"email", "password"} (plain text)
-       -> access_token (1 h), refresh_token (30 d), token_type "bearer"
-  GET  /api/platform/v1/device         -> [ {id, serial, name, online, ...} ]
-  GET  /api/platform/v1/alerts?limit=N -> [ {id, device_id, serial, reason, ts, has_image, ...} ]
-  POST /api/gateway/sessions/live      {"serial", "relayToken": <access_token>}
-       -> {session, playlist: wss://.../media/sessions/<id>/stream, audio}
-  DELETE /api/gateway/sessions/<session> -> {"message": "This viewing session has ended."}
-  GET  /api/platform/v1/alerts/<id>/image -> image bytes
-  GET  /api/platform/v1/alerts/<id>/clip  -> video/mp4
+  POST /v1/auth/login    {"email", "password"}
+       -> {access_token (1 h), refresh_token (30 d), access_server{token_id, ...}}
+  POST /v1/auth/refresh  {"refresh_token"} (no bearer) -> same shape as login;
+       refresh_token may be omitted (keep the old one). 401/403 = log in again.
+  GET  /v1/device        -> [{id, serial, name, online, device_model, product_id,
+       device_capacities, audio{can_hear,can_talk,full_duplex}, grants[], role,
+       channel_count, cloud_supported, battery, icon_url, aes_key, ...}]
+  GET  /v1/device/<serial>/plan     -> {status, plan_name, mode, retention_days, ...}
+  GET  /v1/device/<serial>/channels -> {channel_count, nvr_online,
+       channels[{channel, name, online, live_allowed, linked_serial}]}
+  GET  /v1/alerts?limit=N[&serial=S][&before=<ts>&before_id=<id>]
+       -> [{id, device_id, serial, reason, severity, ts, read, has_image}], newest
+       first; pass the last row's ts/id as before/before_id for older pages.
+  GET  /v1/alerts/<id>/image -> image/jpeg;  GET /v1/alerts/<id>/clip -> video/mp4
+  GET  /v1/device/<serial>/recordings?from_unix&to_unix&limit=500&channel=0
+       -> cloud-plan recordings (header x-iotek-has-more); playback is
+       /recordings/<start>/index (seek points) then /recordings/<start>/media.
 
-Still unknown: the refresh endpoint and device settings.
-Until the refresh call is captured we simply log in again shortly before
-the access token expires.
+  POST /api/gateway/sessions/live {"serial", "relayToken", "quality": "ld"|"hd"}
+       -> {session, playlist: wss://.../media-v7/sessions/<id>/stream, audio, quality}
+       relayToken is access_server.token_id (the web client falls back to the
+       access token). LD is the old "SD" substream.
+  DELETE /api/gateway/sessions/<session> -> 404 {"message": "...has ended."} is normal.
+
+Settings are not exposed by the web client: /v1/device/<serial> and
+/v1/device/<serial>/settings return 404 "This action is not available."
 """
 from __future__ import annotations
 
@@ -35,12 +49,15 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORM_BASE_URL = "https://user.zmodo.com"
 LOGIN_PATH = "/api/platform/v1/auth/login"
+REFRESH_PATH = "/api/platform/v1/auth/refresh"
 DEVICES_PATH = "/api/platform/v1/device"
+DEVICE_PATH = "/api/platform/v1/device/{serial}/{kind}"
 ALERTS_PATH = "/api/platform/v1/alerts"
 LIVE_SESSION_PATH = "/api/gateway/sessions/live"
 SESSION_PATH = "/api/gateway/sessions/{session}"
 ALERT_MEDIA_PATH = "/api/platform/v1/alerts/{alert_id}/{kind}"
 ALERT_MEDIA_KINDS = ("image", "clip")
+LIVE_QUALITIES = ("ld", "hd")
 _ALERT_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 # Renew the access token this many seconds before its JWT "exp".
@@ -130,16 +147,43 @@ class ZmodoPlatformApi:
                     f"Login failed ({resp.status}): {await _error_text(resp)}"
                 )
             data = await resp.json(content_type=None)
+        self._store_tokens(data)
+        return data
 
+    async def refresh(self) -> bool:
+        """Renew the access token with the refresh token; False if it was rejected."""
+        if not self.refresh_token:
+            return False
+        async with self._session.post(
+            f"{self._base}{REFRESH_PATH}",
+            json={"refresh_token": self.refresh_token},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status >= 300:
+                _LOGGER.debug("Token refresh failed (%s); logging in", resp.status)
+                return False
+            data = await resp.json(content_type=None)
+        try:
+            self._store_tokens(data)
+        except ZmodoPlatformAuthError:
+            return False
+        return True
+
+    def _store_tokens(self, data: dict[str, Any]) -> None:
         token = data.get("access_token")
         if not token:
-            raise ZmodoPlatformAuthError(f"Login returned no access_token: {data}")
+            raise ZmodoPlatformAuthError("Auth response has no access_token")
         self.access_token = token
-        self.refresh_token = data.get("refresh_token")
-        self.access_server = data.get("access_server") or {}
+        self.refresh_token = data.get("refresh_token") or self.refresh_token
+        # A refresh may omit access_server; keep the login's copy then.
+        self.access_server = data.get("access_server") or self.access_server
         self.user_id = self.access_server.get("client_id")
         self._expires_at = jwt_expiry(token) or (time.time() + 3600)
-        return data
+
+    @property
+    def relay_token(self) -> str | None:
+        """Token the gateway wants as relayToken (as the web client picks it)."""
+        return self.access_server.get("token_id") or self.access_token
 
     async def ensure_token(self) -> str:
         """Return a valid access token, logging in again when near expiry."""
@@ -147,7 +191,7 @@ class ZmodoPlatformApi:
             if (
                 not self.access_token
                 or time.time() > self._expires_at - TOKEN_RENEW_MARGIN
-            ):
+            ) and not await self.refresh():
                 await self.login()
             assert self.access_token
             return self.access_token
@@ -190,17 +234,47 @@ class ZmodoPlatformApi:
         """Return the account's cameras."""
         return await self._request("GET", DEVICES_PATH)
 
-    async def get_alerts(self, limit: int = 20) -> list[dict[str, Any]]:
-        """Return recent alerts, newest first."""
-        return await self._request("GET", ALERTS_PATH, params={"limit": limit})
+    async def get_device_plan(self, serial: str) -> dict[str, Any]:
+        """Return a camera's cloud plan (status, plan_name, mode, retention_days)."""
+        return await self._request("GET", self._device_path(serial, "plan"))
 
-    async def start_live_session(self, serial: str) -> dict[str, Any]:
-        """Open a live session; returns {session, playlist (wss URL), audio}."""
-        token = await self.ensure_token()
+    async def get_device_channels(self, serial: str) -> dict[str, Any]:
+        """Return a camera/recorder's channel list (NVRs have several)."""
+        return await self._request("GET", self._device_path(serial, "channels"))
+
+    @staticmethod
+    def _device_path(serial: str, kind: str) -> str:
+        if not _ALERT_ID_RE.fullmatch(serial or ""):
+            raise ValueError(f"Invalid serial: {serial!r}")
+        return DEVICE_PATH.format(serial=serial, kind=kind)
+
+    async def get_alerts(
+        self,
+        limit: int = 20,
+        serial: str | None = None,
+        before: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return alerts newest first, optionally for one camera.
+
+        ``before`` is the last alert of the previous page, to fetch older ones.
+        """
+        params: dict[str, Any] = {"limit": limit}
+        if serial:
+            params["serial"] = serial
+        if before:
+            params["before"] = before["ts"]
+            params["before_id"] = before["id"]
+        return await self._request("GET", ALERTS_PATH, params=params)
+
+    async def start_live_session(self, serial: str, quality: str = "ld") -> dict[str, Any]:
+        """Open a live session; returns {session, playlist (wss URL), audio, quality}."""
+        if quality not in LIVE_QUALITIES:
+            raise ValueError(f"quality must be one of {LIVE_QUALITIES}: {quality!r}")
+        await self.ensure_token()
         return await self._request(
             "POST",
             LIVE_SESSION_PATH,
-            json_body={"serial": serial, "relayToken": token},
+            json_body={"serial": serial, "relayToken": self.relay_token, "quality": quality},
         )
 
     async def end_live_session(self, session_id: str) -> None:
