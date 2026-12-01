@@ -5,8 +5,8 @@ The platform API authenticates with a Bearer header, which neither ffmpeg
 in between:
 
 * ``/api/zmodo/live/<entry_id>/<serial>`` — live stream, decrypted to MPEG-TS.
-* ``/api/zmodo/alert/<entry_id>/<alert_id>/<image|clip>`` — alert still or
-  MP4 clip, proxied with Range support so the clip is seekable.
+* ``/api/zmodo/alert/<entry_id>/<alert_id>/<image|clip>`` — alert still
+  (proxied), or the clip converted to a cached, seekable MP4.
 
 Access is allowed for authenticated HA requests (e.g. a companion-app
 notification using the relative path) or with the per-run secret key used
@@ -19,9 +19,12 @@ import contextlib
 import hmac
 import logging
 import secrets
+import tempfile
+from pathlib import Path
 from urllib.parse import quote
 
 from aiohttp import web
+from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.http import KEY_AUTHENTICATED, HomeAssistantView
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -29,8 +32,8 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_LOCAL_STREAMS, DOMAIN, OPT_LOCAL_HOST
 from .local_stream import OP_START_HD, OP_START_SD_SUB
-from .platform_api import alert_media_path
-from .stream import LiveHub
+from .platform_api import ZmodoPlatformError, alert_media_path
+from .stream import LiveHub, clip_to_ts
 
 QUALITIES = ("sd", "hd")
 
@@ -39,6 +42,10 @@ _LOGGER = logging.getLogger(__name__)
 RELAY_KEY = f"{DOMAIN}_relay_key"
 RELAY_REGISTERED = f"{DOMAIN}_relay_registered"
 HUBS = f"{DOMAIN}_live_hubs"
+CLIP_MAX_BYTES = 24 * 1024 * 1024  # the web client's limit
+CLIP_CACHE_KEEP = 20               # converted clips kept on disk
+# ponytail: one clip conversion at a time; clips are ~0.5 MB and rare.
+_CLIP_LOCK = asyncio.Lock()
 _PASS_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
                  "Last-Modified", "ETag")
 
@@ -204,6 +211,76 @@ class ZmodoLiveRelayView(HomeAssistantView):
             return response
 
 
+def _clip_keys(coordinator, alert_id: str) -> list[str]:
+    """AES keys to try for a clip: the alerting camera's first, then the rest."""
+    data = coordinator.data or {}
+    devices = data.get("devices", {})
+    owner = next(
+        (serial for serial, alerts in data.get("platform_alerts", {}).items()
+         if any(a.get("id") == alert_id for a in alerts)),
+        None,
+    )
+    order = [owner] + [s for s in devices if s != owner]
+    return [k for k in (devices.get(s, {}).get("aes_key") for s in order if s) if k]
+
+
+def _prepare_clip_dir(path: Path) -> None:
+    path.mkdir(exist_ok=True)
+    clips = sorted(path.glob("*.mp4"), key=lambda f: f.stat().st_mtime, reverse=True)
+    for old in clips[CLIP_CACHE_KEEP:]:
+        old.unlink(missing_ok=True)
+
+
+async def _clip_mp4(hass: HomeAssistant, coordinator, alert_id: str) -> Path:
+    """Return a cached, playable MP4 of an alert clip (converting native clips)."""
+    out = Path(tempfile.gettempdir()) / "zmodo_clips" / f"{alert_id}.mp4"
+    async with _CLIP_LOCK:
+        if await hass.async_add_executor_job(out.exists):
+            return out
+        chunks: list[bytes] = []
+        size = 0
+        async with coordinator.platform.open_media(alert_media_path(alert_id, "clip")) as resp:
+            if resp.status >= 300:
+                raise ZmodoPlatformError(f"download failed ({resp.status})")
+            async for chunk in resp.content.iter_chunked(64 * 1024):
+                size += len(chunk)
+                if size > CLIP_MAX_BYTES:
+                    raise ValueError("clip too large")
+                chunks.append(chunk)
+        data = b"".join(chunks)
+        await hass.async_add_executor_job(_prepare_clip_dir, out.parent)
+
+        if data[4:8] == b"ftyp":  # already a real MP4
+            await hass.async_add_executor_job(out.write_bytes, data)
+            return out
+
+        ts = b""
+        for key in _clip_keys(coordinator, alert_id):
+            try:
+                ts = await hass.async_add_executor_job(clip_to_ts, data, key)
+            except ValueError:  # malformed key
+                continue
+            if ts:
+                break
+        if not ts:
+            raise ValueError("no decodable keyframe (unknown camera key?)")
+
+        part = out.with_suffix(".part")
+        proc = await asyncio.create_subprocess_exec(
+            get_ffmpeg_manager(hass).binary,
+            "-y", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0",
+            "-c", "copy", "-movflags", "+faststart", "-f", "mp4", str(part),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await proc.communicate(ts)
+        if proc.returncode:
+            raise RuntimeError(f"ffmpeg remux failed: {err.decode(errors='replace')[-300:]}")
+        await hass.async_add_executor_job(part.replace, out)
+        return out
+
+
 class ZmodoAlertMediaView(HomeAssistantView):
     """Proxy an alert's image or MP4 clip from the platform API."""
 
@@ -229,6 +306,15 @@ class ZmodoAlertMediaView(HomeAssistantView):
             path = alert_media_path(alert_id, kind)
         except ValueError:
             return web.Response(status=404)
+
+        if kind == "clip":
+            try:
+                mp4 = await _clip_mp4(self.hass, coordinator, alert_id)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Zmodo alert %s clip failed: %s", alert_id, err)
+                return web.Response(status=502)
+            # FileResponse handles Range (seeking) and HEAD itself.
+            return web.FileResponse(mp4, headers={"Cache-Control": "private, max-age=3600"})
 
         upstream_headers = {}
         if "Range" in request.headers:

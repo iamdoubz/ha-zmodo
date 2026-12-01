@@ -54,11 +54,13 @@ def _nals(data: bytes) -> list[bytes]:
 
 
 def _access_units(nals: list[bytes]) -> list[list[bytes]]:
-    """Group NALs into access units (new AU at each VCL NAL after a VCL NAL)."""
+    """Group NALs into access units: a new AU starts at a VCL NAL, or at
+    SEI/SPS/PPS/AUD, that follows a VCL NAL (so an IDR keeps its SPS/PPS)."""
     groups, cur, has_vcl = [], [], False
     for nal in nals:
-        is_vcl = 1 <= (nal[0] & 0x1F) <= 5
-        if is_vcl and has_vcl:
+        t = nal[0] & 0x1F
+        is_vcl = 1 <= t <= 5
+        if (is_vcl or t in (6, 7, 8, 9)) and has_vcl:
             groups.append(cur); cur, has_vcl = [], False
         cur.append(nal)
         has_vcl = has_vcl or is_vcl
@@ -82,6 +84,40 @@ def _structural_checks(S, ts: bytes, n_frames: int) -> None:
     body, stored_crc = section[:-4], int.from_bytes(section[-4:], "big")
     assert S._crc32_mpeg(body) == stored_crc, "PAT CRC invalid"
     print(f"structural OK: {len(ts)//188} TS packets, PIDs {sorted(pids)}, PAT CRC valid")
+
+
+def _check_clip(S, aus, ffmpeg: str, ffprobe: str, tmp: str) -> None:
+    """Native alert clip (as /alerts/<id>/clip serves it) -> clip_to_ts -> MP4."""
+    import struct
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    key = "0123456789ABCDEF0123456789ABCDEF"
+    clip = bytearray()
+    for idx, au in enumerate(aus):
+        payload = b"".join(b"\x00\x00\x00\x01" + n for n in au)
+        is_key = any((n[0] & 0x1F) == 5 for n in au)
+        if is_key:  # camera encrypts the first 256 bytes of keyframes
+            n = min(256, len(payload) // 16 * 16)
+            enc = Cipher(algorithms.AES(key.encode()), modes.CBC(bytes(16))).encryptor()
+            payload = enc.update(payload[:n]) + enc.finalize() + payload[n:]
+        tag = S.TAG_KEYFRAME if is_key else S.TAG_PFRAME
+        clip += struct.pack("<4sI8sQ8s", tag, len(payload), b"\x0a\x1e\x0e" + bytes(5),
+                            idx * 100_000, bytes(8)) + payload
+        clip += struct.pack("<4sI8s", b"01wb", 164, bytes(8)) + bytes(164)  # audio, skipped
+
+    assert S.clip_to_ts(bytes(clip), "F" * 32) == b"", "wrong key must yield nothing"
+    ts = S.clip_to_ts(bytes(clip), key)
+    mp4 = os.path.join(tmp, "clip.mp4")
+    r = subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0",
+                        "-c", "copy", "-movflags", "+faststart", "-f", "mp4", mp4],
+                       input=ts, capture_output=True)
+    assert r.returncode == 0, f"remux failed: {r.stderr[-300:]}"
+    nb = subprocess.run(
+        [ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
+         "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1", mp4],
+        capture_output=True, text=True).stdout.split()[0]
+    assert abs(int(nb) - len(aus)) <= 2, f"clip MP4 has {nb} frames, fed {len(aus)}"
+    print(f"clip OK: native clip -> MP4 with {nb} frames")
 
 
 def main() -> int:
@@ -157,6 +193,7 @@ def main() -> int:
             assert abs(int(nb) - len(aus)) <= 2, f"frame count {nb} vs fed {len(aus)}"
             print(f"decode OK: ffmpeg decoded clean; ffprobe sees {codec}, {nb} frames "
                   f"(fed {len(aus)}, {keyframes} keyframes)")
+            _check_clip(S, aus, ffmpeg, ffprobe, tmp)
         print("test_ts_muxer OK")
     return 0
 

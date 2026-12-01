@@ -104,6 +104,32 @@ def parse_frame(message: bytes, aes_key: str) -> ZmodoFrame:
     return ZmodoFrame(tag, ts_us, payload, camera_seconds)
 
 
+def clip_to_ts(data: bytes, aes_key: str) -> bytes:
+    """Convert a native alert clip (back-to-back 00dc/01dc/01wb frames) to MPEG-TS.
+
+    /alerts/<id>/clip is served as video/mp4 but, unless it starts with an
+    ``ftyp`` box, it is the same frame format as the live stream; the web
+    client remuxes it in the browser with the camera's aes_key. Audio frames
+    (16-byte header) are skipped: the muxer is video-only, like live.
+    Returns b"" when no decodable keyframe was found (e.g. wrong key).
+    """
+    muxer = TSMuxer()
+    out: list[bytes] = []
+    pos = 0
+    while pos + 8 <= len(data):
+        kind = data[pos + 2:pos + 4]
+        if data[pos:pos + 2] not in (b"00", b"01") or kind not in (b"dc", b"wb"):
+            break  # not a frame header: stop rather than mux garbage
+        (length,) = struct.unpack_from("<I", data, pos + 4)
+        end = pos + (16 if kind == b"wb" else HEADER_LEN) + length
+        if end > len(data):
+            break  # truncated last frame
+        if kind == b"dc":
+            out.append(muxer.mux(parse_frame(data[pos:end], aes_key)))
+        pos = end
+    return b"".join(out)
+
+
 def camera_clock_delay(camera_seconds: int, local_seconds: float) -> float | None:
     """Seconds between the camera's on-screen clock and local time (midnight-safe).
 

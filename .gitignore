@@ -208,3 +208,8 @@ __marimo__/
 
 # probe output
 stream_sample.bin
+
+# local agent skills (installed tooling)
+.agents/
+.claude/
+skills-lock.json
