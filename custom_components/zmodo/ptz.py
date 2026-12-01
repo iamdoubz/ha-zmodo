@@ -24,6 +24,8 @@ from typing import Any
 
 import aiohttp
 
+from .const import LOGIN_CLIENT_VERSION
+
 _LOGGER = logging.getLogger(__name__)
 
 WS_SCHEME = "wss"                   # overridable in tests to hit a plain ws:// fake
@@ -31,7 +33,7 @@ WS_PORT = 8446
 WS_PATH = "ws"
 PTZ_CONFIG_CMD = 0x1000009          # "cmd" field for a PTZ-config message
 CLIENT_TYPE = 1                     # Login client_type (app constant)
-CLIENT_VERSION = "8.1.0"            # Login client_version (app constant)
+CLIENT_VERSION = LOGIN_CLIENT_VERSION  # Login client_version (app constant)
 DEFAULT_STEP_MS = 100               # ms a button press pans before auto-stop
 MIN_STEP_MS = 20
 MAX_STEP_MS = 2000

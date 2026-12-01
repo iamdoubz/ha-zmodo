@@ -1,12 +1,15 @@
 """Zmodo sensor platform — motion alert sensors."""
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
+import aiohttp
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -14,9 +17,13 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import ZmodoCoordinator
+from .platform_api import ZmodoPlatformError
 from .relay import alert_media_relay_path
 
 _LOGGER = logging.getLogger(__name__)
+
+# Only the opt-in plan/channel sensors poll; plans and channel lists rarely change.
+SCAN_INTERVAL = timedelta(hours=1)
 
 
 async def async_setup_entry(
@@ -33,6 +40,8 @@ async def async_setup_entry(
         entities.append(ZmodoAlertCountSensor(coordinator, device))
         entities.append(ZmodoAlertImageUrlSensor(coordinator, device))
         entities.append(ZmodoAlertVideoUrlSensor(coordinator, device))
+        entities.append(ZmodoPlanSensor(coordinator, device))
+        entities.append(ZmodoChannelsSensor(coordinator, device))
 
     async_add_entities(entities, update_before_add=True)
 
@@ -169,3 +178,80 @@ class ZmodoAlertVideoUrlSensor(_AlertUrlSensor):
     def __init__(self, coordinator: ZmodoCoordinator, device: dict[str, Any]) -> None:
         super().__init__(coordinator, device)
         self._attr_unique_id = f"zmodo_alert_video_url_{self._physical_id}"
+
+
+class _PlatformDetailSensor(SensorEntity):
+    """Base: opt-in diagnostic sensor that polls one per-camera platform endpoint.
+
+    Disabled by default; HA never polls disabled entities, so it costs no API
+    calls unless the user enables it.
+    """
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+    _attr_should_poll = True
+
+    def __init__(self, coordinator: ZmodoCoordinator, device: dict[str, Any]) -> None:
+        self._platform = coordinator.platform
+        self._physical_id: str = device["physical_id"]
+        self._data: dict[str, Any] = {}
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(identifiers={(DOMAIN, self._physical_id)})
+
+    async def _fetch(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def async_update(self) -> None:
+        try:
+            self._data = await self._fetch() or {}
+            self._attr_available = True
+        except (ZmodoPlatformError, aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("%s update failed for %s: %s", self.name, self._physical_id, err)
+            self._attr_available = False
+
+
+class ZmodoPlanSensor(_PlatformDetailSensor):
+    """Sensor: the camera's cloud-recording plan status; plan details as attributes."""
+
+    _attr_name = "Cloud Plan"
+    _attr_icon = "mdi:cloud-check"
+
+    def __init__(self, coordinator: ZmodoCoordinator, device: dict[str, Any]) -> None:
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"zmodo_cloud_plan_{self._physical_id}"
+
+    async def _fetch(self) -> dict[str, Any]:
+        return await self._platform.get_device_plan(self._physical_id)
+
+    @property
+    def native_value(self) -> str | None:
+        return self._data.get("status")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {k: v for k, v in self._data.items() if k not in ("serial", "status")}
+
+
+class ZmodoChannelsSensor(_PlatformDetailSensor):
+    """Sensor: channel count (recorders have several); channel list as attributes."""
+
+    _attr_name = "Channels"
+    _attr_icon = "mdi:video-input-component"
+
+    def __init__(self, coordinator: ZmodoCoordinator, device: dict[str, Any]) -> None:
+        super().__init__(coordinator, device)
+        self._attr_unique_id = f"zmodo_channels_{self._physical_id}"
+
+    async def _fetch(self) -> dict[str, Any]:
+        return await self._platform.get_device_channels(self._physical_id)
+
+    @property
+    def native_value(self) -> int | None:
+        return self._data.get("channel_count")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {k: v for k, v in self._data.items() if k not in ("serial", "channel_count")}

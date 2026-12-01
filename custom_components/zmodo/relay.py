@@ -64,8 +64,8 @@ def get_live_hub(
 ) -> LiveHub:
     """Return the shared live hub for one camera+quality (one session per viewer set).
 
-    SD streams the 480p substream locally (cloud SD fallback); HD streams the
-    1080p mainstream locally only. Both can run at once on the camera.
+    SD streams the 480p substream, HD the 1080p mainstream: over the LAN when a
+    local host is set (cloud fallback), else from the cloud. Both can run at once.
     """
     hubs: dict[tuple[str, str, str], LiveHub] = hass.data.setdefault(HUBS, {})
     key = (coordinator.entry_id, serial, quality)
@@ -85,7 +85,6 @@ def get_live_hub(
             local_host=local_host,
             local_op=OP_START_HD if hd else OP_START_SD_SUB,
             quality=quality,
-            allow_cloud=not hd,  # the cloud has no HD stream
         )
         hubs[key] = hub
     return hub
