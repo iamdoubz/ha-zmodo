@@ -126,6 +126,9 @@ contribute support.
 - **Cloud for everything but local video**: Account login, device discovery,
   settings and alerts all pass through Zmodo/MeShare servers. Live video can run
   locally (see above); nothing else does.
+- **Audio**: Cloud live view and alert clips include the camera's microphone
+  (re-encoded to AAC, which HLS plays and go2rtc turns into Opus for WebRTC).
+  Direct-LAN streams are video-only for now. Two-way talk is not supported.
 - **PTZ is cloud-only**: Pan/tilt runs over Zmodo's cloud command channel (there
   is no LAN path for it), so the `button.<name>_pan_*` controls need the camera
   and your account online. Each press nudges the camera for `number.<name>_pan_step`

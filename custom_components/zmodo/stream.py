@@ -7,7 +7,6 @@ Wire format (reverse-engineered Oct 2026):
 
   Header (little-endian):
     [0:4]   fourcc   b"00dc" = video keyframe, b"01dc" = video P-frame
-                     (audio, if enabled, presumably b"01wb" — not yet seen)
     [4:8]   uint32   payload length
     [8:11]  h, m, s  camera wall-clock time
     [16:24] uint64   capture timestamp in microseconds
@@ -18,6 +17,12 @@ Wire format (reverse-engineered Oct 2026):
 * Keyframes are encrypted: only the first 256 bytes, AES-256-CBC with a zero IV,
   using the ASCII bytes of the aesKey hex string as the 32-byte key.
   P-frames are sent in the clear.
+
+* Audio frames are 180 bytes: b"01wb", uint32 164, uint64 timestamp (us) at
+  [8:16], a 4-byte sub-header at [16:20] and 160 bytes of G.711 A-law (20 ms,
+  8 kHz mono). Sub-header 55 01 50 AA means the 160 bytes are AES-256-CBC
+  encrypted (same key, zero IV, no padding). Audio is re-encoded to AAC for the
+  TS (HA's HLS keeps only AAC/MP3; go2rtc transcodes AAC to Opus for WebRTC).
 """
 from __future__ import annotations
 
@@ -25,7 +30,9 @@ import asyncio
 import json
 import logging
 import struct
+import sys
 from collections.abc import AsyncIterator
+from array import array
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +59,9 @@ PLATFORM_ORIGIN = "https://user.zmodo.com"
 ENCRYPTED_PREFIX = 256
 TAG_KEYFRAME = b"00dc"
 TAG_PFRAME = b"01dc"
+TAG_AUDIO = b"01wb"
+AUDIO_FRAME_LEN = 180
+_AUDIO_ENCRYPTED = b"\x55\x01\x50\xaa"
 
 
 @dataclass
@@ -89,6 +99,112 @@ def decrypt_keyframe(payload: bytes, aes_key: str) -> bytes:
     return dec.update(payload[:n]) + dec.finalize() + payload[n:]
 
 
+def parse_audio(message: bytes, aes_key: str) -> ZmodoFrame | None:
+    """Parse one 180-byte A-law audio frame; None if it isn't the known format."""
+    if (
+        len(message) != AUDIO_FRAME_LEN
+        or message[:4] != TAG_AUDIO
+        or struct.unpack_from("<I", message, 4)[0] != AUDIO_FRAME_LEN - 16
+    ):
+        return None
+    (ts_us,) = struct.unpack_from("<Q", message, 8)
+    alaw = message[20:]
+    if message[16:20] == _AUDIO_ENCRYPTED:
+        if not aes_key:
+            return None
+        dec = Cipher(algorithms.AES(aes_key.encode("ascii")), modes.CBC(bytes(16))).decryptor()
+        alaw = dec.update(alaw) + dec.finalize()
+    return ZmodoFrame(TAG_AUDIO, ts_us, alaw)
+
+
+def parse_message(message: bytes, aes_key: str) -> ZmodoFrame | None:
+    """Parse a video or audio frame; None for frames we can't use."""
+    if message[:4] == TAG_AUDIO:
+        return parse_audio(message, aes_key)
+    return parse_frame(message, aes_key)
+
+
+def _alaw_to_s16(code: int) -> int:
+    """G.711 A-law byte -> signed 16-bit sample (ITU-T G.711 expansion)."""
+    n = code ^ 0x55
+    seg = (n & 0x70) >> 4
+    val = ((n & 0x0F) << 4) + (8 if seg == 0 else 0x108)
+    if seg > 1:
+        val <<= seg - 1
+    return val if n & 0x80 else -val
+
+
+_ALAW = [_alaw_to_s16(i) for i in range(256)]
+AAC_RATE = 48000
+_ADTS_RATE_INDEX = 3  # 48 kHz
+
+
+class AacEncoder:
+    """A-law 8 kHz mono -> AAC-LC ADTS frames, via PyAV (HA ships it for `stream`).
+
+    The encoder resamples to 48 kHz and buffers to 1024-sample frames itself.
+    ``encode`` returns [(adts_frame, pts_us)] on the input's microsecond clock.
+    """
+
+    def __init__(self) -> None:
+        import av  # noqa: PLC0415 - optional; only when audio is enabled
+
+        self._av = av
+        self._enc = av.CodecContext.create("aac", "w")
+        self._enc.sample_rate = AAC_RATE
+        self._enc.layout = "mono"
+        self._enc.format = "fltp"
+        self._enc.bit_rate = 32000
+        self._t0_us: int | None = None   # timestamp of the first sample fed
+        self._fed = 0                    # 8 kHz samples fed so far
+        self._out = 0                    # 48 kHz samples emitted so far
+
+    @staticmethod
+    def available() -> bool:
+        try:
+            import av  # noqa: F401, PLC0415
+        except ImportError:
+            return False
+        return True
+
+    def encode(self, alaw: bytes, ts_us: int) -> list[tuple[bytes, int]]:
+        if self._t0_us is None:
+            self._t0_us = ts_us
+        pcm = array("h", (_ALAW[b] for b in alaw))
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        frame = self._av.AudioFrame(format="s16", layout="mono", samples=len(alaw))
+        frame.planes[0].update(pcm.tobytes())
+        frame.sample_rate = 8000
+        self._fed += len(alaw)
+        out = []
+        for packet in self._enc.encode(frame):
+            data = bytes(packet)
+            pts_us = self._t0_us + self._out * 1_000_000 // AAC_RATE
+            self._out += self._enc.frame_size or 1024
+            out.append((_adts_header(len(data)) + data, pts_us))
+        return out
+
+    def drift_us(self, ts_us: int) -> int:
+        """How far ``ts_us`` is from where the fed sample count says we are."""
+        if self._t0_us is None:
+            return 0
+        return ts_us - (self._t0_us + self._fed * 125)  # 125 us per 8 kHz sample
+
+
+def _adts_header(payload_len: int) -> bytes:
+    """7-byte ADTS header: AAC-LC, 48 kHz, mono, no CRC."""
+    n = payload_len + 7
+    return bytes([
+        0xFF, 0xF1,
+        0x40 | (_ADTS_RATE_INDEX << 2),          # profile LC, sample-rate index
+        0x40 | (n >> 11),                         # channel config 1, length hi
+        (n >> 3) & 0xFF,
+        ((n & 0x07) << 5) | 0x1F,                 # length lo, buffer fullness
+        0xFC,
+    ])
+
+
 def parse_frame(message: bytes, aes_key: str) -> ZmodoFrame:
     """Parse (and decrypt if needed) one binary WebSocket message."""
     if len(message) < HEADER_LEN:
@@ -110,10 +226,10 @@ def clip_to_ts(data: bytes, aes_key: str) -> bytes:
     /alerts/<id>/clip is served as video/mp4 but, unless it starts with an
     ``ftyp`` box, it is the same frame format as the live stream; the web
     client remuxes it in the browser with the camera's aes_key. Audio frames
-    (16-byte header) are skipped: the muxer is video-only, like live.
+    (16-byte header) become an AAC track when PyAV is available.
     Returns b"" when no decodable keyframe was found (e.g. wrong key).
     """
-    muxer = TSMuxer()
+    muxer = TSMuxer(audio=TAG_AUDIO in data)
     out: list[bytes] = []
     pos = 0
     while pos + 8 <= len(data):
@@ -124,9 +240,12 @@ def clip_to_ts(data: bytes, aes_key: str) -> bytes:
         end = pos + (16 if kind == b"wb" else HEADER_LEN) + length
         if end > len(data):
             break  # truncated last frame
-        if kind == b"dc":
-            out.append(muxer.mux(parse_frame(data[pos:end], aes_key)))
+        frame = parse_message(data[pos:end], aes_key)
+        if frame is not None:
+            out.append(muxer.mux(frame))
         pos = end
+    if out:
+        out.append(bytes(muxer._audio_buf))  # trailing audio after the last video frame
     return b"".join(out)
 
 
@@ -173,7 +292,10 @@ def split_annexb(data: bytes) -> list[bytes]:
 _PID_PAT = 0x0000
 _PID_PMT = 0x1000
 _PID_VIDEO = 0x0100
+_PID_AUDIO = 0x0101
 _STREAM_TYPE_H264 = 0x1B
+_STREAM_TYPE_AAC = 0x0F    # ADTS
+AUDIO_RESYNC_US = 200_000  # restart the AAC timeline when audio jumps this far
 _PROGRAM = 1
 _PTS_HZ = 90000           # TS 90 kHz clock
 _PTS_START = _PTS_HZ      # start PTS at 1 s so demuxers never see a zero/negative base
@@ -208,14 +330,16 @@ def _build_pat() -> bytes:
     return _psi_packet(_PID_PAT, 0x00, body)
 
 
-def _build_pmt() -> bytes:
+def _build_pmt(audio: bool = False) -> bytes:
     body = struct.pack(">H", _PROGRAM)
     body += bytes([0xC1, 0x00, 0x00])
     body += struct.pack(">H", 0xE000 | _PID_VIDEO)  # PCR_PID
     body += struct.pack(">H", 0xF000 | 0)           # program_info_length = 0
-    body += bytes([_STREAM_TYPE_H264])
-    body += struct.pack(">H", 0xE000 | _PID_VIDEO)  # elementary_PID
-    body += struct.pack(">H", 0xF000 | 0)           # ES_info_length = 0
+    streams = [(_STREAM_TYPE_H264, _PID_VIDEO)] + ([(_STREAM_TYPE_AAC, _PID_AUDIO)] if audio else [])
+    for stream_type, pid in streams:
+        body += bytes([stream_type])
+        body += struct.pack(">H", 0xE000 | pid)     # elementary_PID
+        body += struct.pack(">H", 0xF000 | 0)       # ES_info_length = 0
     return _psi_packet(_PID_PMT, 0x02, body)
 
 
@@ -231,11 +355,13 @@ def _pcr_bytes(pts90: int) -> bytes:
     ])
 
 
-def _pes_header(pts90: int) -> bytes:
+def _pes_header(pts90: int, stream_id: int = 0xE0, es_len: int = 0) -> bytes:
     pts = pts90 & 0x1FFFFFFFF
+    # PES_packet_length: 0 = unbounded (video only); audio gives its real size.
+    pes_len = es_len + 8 if es_len and es_len + 8 <= 0xFFFF else 0
     return (
-        b"\x00\x00\x01\xE0"          # start code + stream_id (video)
-        + b"\x00\x00"                # PES_packet_length 0 = unbounded
+        b"\x00\x00\x01" + bytes([stream_id])
+        + struct.pack(">H", pes_len)
         + bytes([0x80, 0x80, 5])     # marker, PTS-only flag, header len
         + bytes([
             0x21 | (((pts >> 30) & 0x7) << 1),
@@ -248,7 +374,7 @@ def _pes_header(pts90: int) -> bytes:
 
 
 class TSMuxer:
-    """Video-only MPEG-TS muxer for H.264 Annex-B access units.
+    """MPEG-TS muxer for H.264 Annex-B access units, plus optional AAC audio.
 
     Same interface as the old FLV muxer so the hub is container-agnostic:
     ``new_source()`` resets per upstream session, ``mux_tags()`` returns
@@ -259,21 +385,35 @@ class TSMuxer:
 
     file_header = b""  # TS needs no separate file header; PAT/PMT is the start
 
-    def __init__(self) -> None:
-        self.config_tag: bytes = _build_pat() + _build_pmt()
+    def __init__(self, audio: bool = False) -> None:
+        self.audio = False
+        self.config_tag: bytes = b""
+        self.set_audio(audio)
         self._sps: bytes | None = None
         self._pps: bytes | None = None
-        self._cc = 0                 # video PID continuity counter
+        self._cc = {_PID_VIDEO: 0, _PID_AUDIO: 0}  # per-PID continuity counters
         self._t0: int | None = None
         self._pts_base = _PTS_START
         self._last_pts = -1
         self._need_config = True
+        self._aac: AacEncoder | None = None
+        self._audio_buf = bytearray()  # AAC TS packets waiting for the next video chunk
+
+    def set_audio(self, enabled: bool) -> None:
+        """Carry an AAC track (only if PyAV is importable). Call before muxing a source."""
+        enabled = bool(enabled) and AacEncoder.available()
+        if enabled != self.audio or not self.config_tag:
+            self.audio = enabled
+            self.config_tag = _build_pat() + _build_pmt(enabled)
+            self._need_config = True
 
     def new_source(self) -> None:
         """Prepare for frames from a new upstream session."""
         self._t0 = None
         self._pts_base = self._last_pts + _PTS_HZ // 10 if self._last_pts >= 0 else _PTS_START
         self._need_config = True
+        self._aac = None
+        self._audio_buf.clear()
 
     def _build_es(self, frame: ZmodoFrame, nals: list[bytes]) -> bytes:
         parts = [_AUD]
@@ -287,16 +427,18 @@ class TSMuxer:
         return b"".join(parts)
 
     def _video_packets(self, es: bytes, pts90: int, keyframe: bool) -> bytes:
-        payload = _pes_header(pts90) + es
+        return self._packets(_PID_VIDEO, _pes_header(pts90) + es, pts90, keyframe, pcr=True)
+
+    def _packets(self, pid: int, payload: bytes, pts90: int, keyframe: bool, pcr: bool) -> bytes:
         out = bytearray()
         pos, n, first = 0, len(payload), True
         while pos < n:
-            cc = self._cc
-            self._cc = (cc + 1) & 0x0F
-            b1 = (0x40 if first else 0x00) | (_PID_VIDEO >> 8)
-            b2 = _PID_VIDEO & 0xFF
+            cc = self._cc[pid]
+            self._cc[pid] = (cc + 1) & 0x0F
+            b1 = (0x40 if first else 0x00) | (pid >> 8)
+            b2 = pid & 0xFF
             af = b""
-            if first:                       # PCR (and random-access flag on keyframes)
+            if first and pcr:               # PCR (and random-access flag on keyframes)
                 af = bytes([(0x40 if keyframe else 0x00) | 0x10]) + _pcr_bytes(pts90)
             avail = 184 - (1 + len(af)) if af else 184
             remaining = n - pos
@@ -326,6 +468,8 @@ class TSMuxer:
         Nothing is emitted until the first keyframe carrying SPS/PPS; PAT+PMT
         (config_tag) is emitted before the first keyframe of every source.
         """
+        if frame.tag == TAG_AUDIO:
+            return self._mux_audio(frame)
         if not frame.is_video:
             return []
         nals = split_annexb(frame.payload)
@@ -352,9 +496,35 @@ class TSMuxer:
         es = self._build_es(frame, nals)
         if es == _AUD:   # nothing but a delimiter — no slice data to send
             return out
-        out.append((self._video_packets(es, pts, frame.is_keyframe), frame.is_keyframe))
+        # Buffered audio rides along with the video chunk, so the hub's chunk
+        # budgets (queue/GOP cache, sized in video frames) are unchanged.
+        video = bytes(self._audio_buf) + self._video_packets(es, pts, frame.is_keyframe)
+        self._audio_buf.clear()
+        out.append((video, frame.is_keyframe))
         self._last_pts = pts
         return out
+
+    def _mux_audio(self, frame: ZmodoFrame) -> list[tuple[bytes, bool]]:
+        """AAC-encode one A-law frame into the pending audio buffer (emits nothing).
+
+        Audio before the first keyframe is dropped.
+        """
+        if not self.audio or self._t0 is None or frame.timestamp_us < self._t0:
+            return []
+        if self._aac is not None and abs(self._aac.drift_us(frame.timestamp_us)) > AUDIO_RESYNC_US:
+            self._aac = None  # gap or jump in the camera's audio: restart its timeline
+        if self._aac is None:
+            try:
+                self._aac = AacEncoder()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Disabling audio: AAC encoder unavailable (%s)", err)
+                self.set_audio(False)
+                return []
+        for adts, pts_us in self._aac.encode(frame.payload, frame.timestamp_us):
+            pts = self._pts_base + max(0, (pts_us - self._t0) * 9 // 100)
+            pes = _pes_header(pts, 0xC0, len(adts)) + adts
+            self._audio_buf += self._packets(_PID_AUDIO, pes, pts, False, pcr=False)
+        return []
 
     def mux(self, frame: ZmodoFrame) -> bytes:
         """Single-consumer helper: file header + chunks as one byte string."""
@@ -580,6 +750,7 @@ class LiveHub:
         self.active_source = "local"
         self.sessions_opened += 1
         self._muxer.new_source()
+        self._muxer.set_audio(False)  # ponytail: LAN reader is video-only until audio is probed
         self._gop.clear()
 
         def _remember_key(key: str) -> None:
@@ -612,6 +783,7 @@ class LiveHub:
                 raise ValueError(f"Live session response has no playlist: {live}")
             token = await self._platform.ensure_token()
             self._muxer.new_source()
+            self._muxer.set_audio(bool(live.get("audio")))
             self._gop.clear()
             ws = await self._http.ws_connect(
                 url,
@@ -657,7 +829,9 @@ class LiveHub:
                 msg = await asyncio.wait_for(ws.receive(), timeout=WS_IDLE_TIMEOUT)
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     try:
-                        self.aes_key = parse_config(msg.data).get("aesKey") or self.aes_key
+                        cfg = parse_config(msg.data)
+                        self.aes_key = cfg.get("aesKey") or self.aes_key
+                        self._muxer.set_audio(bool(cfg.get("audio")))
                     except ValueError:
                         _LOGGER.debug("Ignoring text message: %s", msg.data[:200])
                     continue
@@ -684,7 +858,12 @@ class LiveHub:
             msg = await next_message()
             if msg is None:
                 return
-            frame = parse_frame(msg, self.aes_key)
+            frame = parse_message(msg, self.aes_key)
+            if frame is None:
+                continue
+            if not frame.is_video:  # audio: buffered by the muxer, sent with video
+                self._muxer.mux_tags(frame)
+                continue
             self._got_frames = True
 
             # Lag watchdog: compare arrival time with the camera clock.

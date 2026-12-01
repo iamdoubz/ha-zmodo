@@ -10,8 +10,9 @@ evidence to attach to a pull request adding support for it.
 It logs in with the firmware's built-in credentials, asks the camera for its own
 AES key, then tries each known "start video" opcode. For every opcode that
 streams, it saves a short raw H.264 sample (``<ip>_<opcode>.h264``) and, if
-``ffprobe`` is on PATH, prints the resolution/codec. Nothing is written to the
-camera; only reads and a video request are sent.
+``ffprobe`` is on PATH, prints the resolution/codec. It also counts any audio
+(``01wb``) frames the camera sends alongside the video. Nothing is written to
+the camera; only reads and a video request are sent.
 
 Dependencies: ``cryptography`` (already an integration dependency). ``ffprobe``
 (from ffmpeg) is optional but recommended so the report includes resolutions.
@@ -44,6 +45,8 @@ USER = b"ZMDNVRLOGIN"
 PASSWORD = b"Zmodo963852"
 
 VIDEO_TAGS = (b"00dc", b"01dc")
+AUDIO_TAG = b"01wb"          # 16-byte header; 4-byte sub-header + 160 B A-law
+AUDIO_ENCRYPTED = b"\x55\x01\x50\xaa"
 
 
 def frame(op: int, payload: bytes = b"") -> bytes:
@@ -71,7 +74,7 @@ class Conn:
             self.buf += chunk
 
     def next_message(self):
-        """Return ('ctrl', opcode, payload) or ('video', tag, payload)."""
+        """Return ('ctrl', opcode, payload), ('video', tag, payload) or ('audio', tag, payload)."""
         self._want(4)
         tag = self.buf[:4]
         if tag == MAGIC:
@@ -89,6 +92,13 @@ class Conn:
             payload = self.buf[32:32 + length]
             self.buf = self.buf[32 + length:]
             return "video", tag, payload
+        if tag == AUDIO_TAG:
+            self._want(16)
+            length = struct.unpack_from("<I", self.buf, 4)[0]
+            self._want(16 + length)
+            payload = self.buf[16:16 + length]
+            self.buf = self.buf[16 + length:]
+            return "audio", tag, payload
         raise ValueError(f"unexpected frame tag {tag!r} (is this a Zmodo port-8000 stream?)")
 
     def close(self):
@@ -116,10 +126,10 @@ def get_key(c: Conn) -> str | None:
     return None
 
 
-def capture(c: Conn, op: int, key: bytes, out_path: str, seconds: float = 3.0) -> tuple[int, int]:
-    """Request `op`, save decoded elementary stream, return (keyframes, pframes)."""
+def capture(c: Conn, op: int, key: bytes, out_path: str, seconds: float = 3.0) -> tuple[int, int, int, int]:
+    """Request `op`, save decoded video; return (keyframes, pframes, audio, encrypted audio)."""
     c.send(frame(op))  # header-only start-video
-    kf = pf = 0
+    kf = pf = af = aenc = 0
     deadline = time.time() + seconds
     with open(out_path, "wb") as fh:
         while time.time() < deadline:
@@ -127,6 +137,10 @@ def capture(c: Conn, op: int, key: bytes, out_path: str, seconds: float = 3.0) -
                 kind, tag, payload = c.next_message()
             except (socket.timeout, ConnectionError):
                 break
+            if kind == "audio":
+                af += 1
+                aenc += payload[:4] == AUDIO_ENCRYPTED
+                continue
             if kind != "video":
                 continue
             if tag == b"00dc":
@@ -137,7 +151,7 @@ def capture(c: Conn, op: int, key: bytes, out_path: str, seconds: float = 3.0) -
             else:
                 pf += 1
             fh.write(payload)
-    return kf, pf
+    return kf, pf, af, aenc
 
 
 def ffprobe(path: str) -> str:
@@ -194,7 +208,7 @@ def main() -> int:
             if not login(c):
                 raise RuntimeError("login failed on retry")
             out = f"{ip}_{op:#06x}_{label}.h264"
-            kf, pf = capture(c, op, key.encode(), out)
+            kf, pf, af, aenc = capture(c, op, key.encode(), out)
             c.close()
         except Exception as err:  # noqa: BLE001
             print(f"  0x{op:04x} {label:<14} ERROR: {err}")
@@ -203,6 +217,7 @@ def main() -> int:
             print(f"  0x{op:04x} {label:<14} no video (opcode not supported on this model)")
             continue
         print(f"  0x{op:04x} {label:<14} {kf} keyframes, {pf} p-frames -> {out}")
+        print(f"  {'':21}audio: {af} frames" + (f" ({aenc} encrypted)" if af else " (none sent)"))
         print(ffprobe(out))
         results.append((op, label, out))
 

@@ -87,23 +87,45 @@ def _structural_checks(S, ts: bytes, n_frames: int) -> None:
 
 
 def _check_clip(S, aus, ffmpeg: str, ffprobe: str, tmp: str) -> None:
-    """Native alert clip (as /alerts/<id>/clip serves it) -> clip_to_ts -> MP4."""
+    """Native alert clip (as /alerts/<id>/clip serves it) -> clip_to_ts -> MP4.
+
+    Video keyframes are encrypted like the camera's; audio is a 440 Hz A-law
+    tone in 20 ms frames, every other one encrypted (sub-header 55 01 50 AA).
+    """
     import struct
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
     key = "0123456789ABCDEF0123456789ABCDEF"
+
+    def enc(data: bytes) -> bytes:
+        e = Cipher(algorithms.AES(key.encode()), modes.CBC(bytes(16))).encryptor()
+        return e.update(data) + e.finalize()
+
+    alaw = subprocess.run(
+        [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000",
+         "-t", str(len(aus) / 10), "-f", "alaw", "-"], capture_output=True, check=True).stdout
+
+    def audio_frame(n: int) -> bytes:
+        pcm = alaw[n * 160:(n + 1) * 160].ljust(160, b"\xd5")
+        sub, body = (b"\x55\x01\x50\xaa", enc(pcm)) if n % 2 else (bytes([0, 1, 0x50, n & 0xFF]), pcm)
+        return struct.pack("<4sIQ", S.TAG_AUDIO, 164, n * 20_000) + sub + body
+
     clip = bytearray()
     for idx, au in enumerate(aus):
         payload = b"".join(b"\x00\x00\x00\x01" + n for n in au)
         is_key = any((n[0] & 0x1F) == 5 for n in au)
         if is_key:  # camera encrypts the first 256 bytes of keyframes
             n = min(256, len(payload) // 16 * 16)
-            enc = Cipher(algorithms.AES(key.encode()), modes.CBC(bytes(16))).encryptor()
-            payload = enc.update(payload[:n]) + enc.finalize() + payload[n:]
+            payload = enc(payload[:n]) + payload[n:]
         tag = S.TAG_KEYFRAME if is_key else S.TAG_PFRAME
         clip += struct.pack("<4sI8sQ8s", tag, len(payload), b"\x0a\x1e\x0e" + bytes(5),
                             idx * 100_000, bytes(8)) + payload
-        clip += struct.pack("<4sI8s", b"01wb", 164, bytes(8)) + bytes(164)  # audio, skipped
+        for k in range(5):  # 5 x 20 ms of audio per 100 ms video frame
+            clip += audio_frame(idx * 5 + k)
+
+    decoded = S.parse_audio(audio_frame(1), key)
+    assert decoded and decoded.payload == alaw[160:320], "encrypted audio must decrypt"
+    assert decoded.timestamp_us == 20_000
 
     assert S.clip_to_ts(bytes(clip), "F" * 32) == b"", "wrong key must yield nothing"
     ts = S.clip_to_ts(bytes(clip), key)
@@ -112,12 +134,24 @@ def _check_clip(S, aus, ffmpeg: str, ffprobe: str, tmp: str) -> None:
                         "-c", "copy", "-movflags", "+faststart", "-f", "mp4", mp4],
                        input=ts, capture_output=True)
     assert r.returncode == 0, f"remux failed: {r.stderr[-300:]}"
-    nb = subprocess.run(
-        [ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
-         "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1", mp4],
-        capture_output=True, text=True).stdout.split()[0]
-    assert abs(int(nb) - len(aus)) <= 2, f"clip MP4 has {nb} frames, fed {len(aus)}"
-    print(f"clip OK: native clip -> MP4 with {nb} frames")
+    probe = subprocess.run(
+        [ffprobe, "-v", "error", "-count_frames", "-show_entries",
+         "stream=codec_name,codec_type,duration,nb_read_frames", "-of", "csv=p=0", mp4],
+        capture_output=True, text=True).stdout.split()
+    streams = {row.split(",")[1]: row.split(",") for row in probe}
+    v = streams["video"]
+    assert v[0] == "h264" and abs(int(v[3]) - len(aus)) <= 2, f"video: {v}"
+    if S.AacEncoder.available():
+        a = streams.get("audio")
+        assert a and a[0] == "aac", f"expected an AAC track, got {probe}"
+        assert abs(float(a[2]) - float(v[2])) < 0.3, f"audio {a[2]}s vs video {v[2]}s"
+        dec = subprocess.run([ffmpeg, "-v", "error", "-i", mp4, "-f", "null", "-"],
+                             capture_output=True, text=True)
+        assert dec.returncode == 0 and not dec.stderr.strip(), dec.stderr[-300:]
+        print(f"clip OK: MP4 with {v[3]} h264 frames + AAC {a[2]}s (video {v[2]}s)")
+    else:
+        assert "audio" not in streams
+        print(f"clip OK: MP4 with {v[3]} h264 frames (PyAV not installed: audio skipped)")
 
 
 def main() -> int:
