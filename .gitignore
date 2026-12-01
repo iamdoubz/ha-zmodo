@@ -208,6 +208,7 @@ __marimo__/
 
 # probe output
 stream_sample.bin
+*.h264
 
 # local agent skills (installed tooling)
 .agents/
