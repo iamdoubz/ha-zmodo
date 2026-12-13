@@ -67,15 +67,16 @@ def async_register_relay(hass: HomeAssistant) -> None:
 
 
 def get_live_hub(
-    hass: HomeAssistant, coordinator, serial: str, aes_key: str, quality: str = "sd"
+    hass: HomeAssistant, coordinator, serial: str, aes_key: str, quality: str = "sd",
+    channel: int = 0,
 ) -> LiveHub:
     """Return the shared live hub for one camera+quality (one session per viewer set).
 
     SD streams the 480p substream, HD the 1080p mainstream: over the LAN when a
     local host is set (cloud fallback), else from the cloud. Both can run at once.
     """
-    hubs: dict[tuple[str, str, str], LiveHub] = hass.data.setdefault(HUBS, {})
-    key = (coordinator.entry_id, serial, quality)
+    hubs: dict[tuple[str, str, str, int], LiveHub] = hass.data.setdefault(HUBS, {})
+    key = (coordinator.entry_id, serial, quality, channel)
     hub = hubs.get(key)
     if hub is None:
         local_host = local_host_for(hass, coordinator.entry_id, serial)
@@ -92,6 +93,7 @@ def get_live_hub(
             local_host=local_host,
             local_op=OP_START_HD if hd else OP_START_SD_SUB,
             quality=quality,
+            channel=channel,
         )
         hubs[key] = hub
     return hub
@@ -110,10 +112,11 @@ def _local_seconds() -> float:
 
 
 def find_live_hub(
-    hass: HomeAssistant, entry_id: str, serial: str, quality: str = "sd"
+    hass: HomeAssistant, entry_id: str, serial: str, quality: str = "sd",
+    channel: int = 0,
 ) -> LiveHub | None:
     """Return the camera's hub for a quality if one exists (no side effects)."""
-    return hass.data.get(HUBS, {}).get((entry_id, serial, quality))
+    return hass.data.get(HUBS, {}).get((entry_id, serial, quality, channel))
 
 
 async def async_stop_live_hubs(hass: HomeAssistant, entry_id: str) -> None:
@@ -130,11 +133,14 @@ def _loopback_base(hass: HomeAssistant) -> str:
     return f"{scheme}://127.0.0.1:{port}"
 
 
-def relay_url(hass: HomeAssistant, entry_id: str, serial: str, quality: str = "sd") -> str:
+def relay_url(
+    hass: HomeAssistant, entry_id: str, serial: str, quality: str = "sd",
+    channel: int = 0,
+) -> str:
     """Loopback URL of a camera's live relay (for ffmpeg/PyAV)."""
     return (
         f"{_loopback_base(hass)}/api/zmodo/live/{entry_id}/"
-        f"{quote(serial, safe='')}/{quality}?key={_relay_key(hass)}"
+        f"{quote(serial, safe='')}/{quality}/{channel}?key={_relay_key(hass)}"
     )
 
 
@@ -162,7 +168,7 @@ def _allowed(hass: HomeAssistant, request: web.Request) -> bool:
 class ZmodoLiveRelayView(HomeAssistantView):
     """Serve a camera's live stream as MPEG-TS over HTTP."""
 
-    url = "/api/zmodo/live/{entry_id}/{serial}/{quality}"
+    url = "/api/zmodo/live/{entry_id}/{serial}/{quality}/{channel}"
     name = "api:zmodo:live"
     requires_auth = False  # checked in _allowed()
 
@@ -170,7 +176,8 @@ class ZmodoLiveRelayView(HomeAssistantView):
         self.hass = hass
 
     async def get(
-        self, request: web.Request, entry_id: str, serial: str, quality: str
+        self, request: web.Request, entry_id: str, serial: str, quality: str,
+        channel: str = "0",
     ) -> web.StreamResponse:
         if not _allowed(self.hass, request):
             return web.Response(status=401)
@@ -184,7 +191,10 @@ class ZmodoLiveRelayView(HomeAssistantView):
         if device is None:
             return web.Response(status=404)
 
-        hub = get_live_hub(self.hass, coordinator, serial, device.get("aes_key", ""), quality)
+        hub = get_live_hub(
+            self.hass, coordinator, serial, device.get("aes_key", ""), quality,
+            int(channel) if channel.isdigit() else 0,
+        )
         stream = hub.stream()
         async with contextlib.aclosing(stream):
             # Wait for real video before answering, so a failed camera

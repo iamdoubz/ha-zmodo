@@ -140,6 +140,7 @@ async def _handshake(
     stream_op: int,
     timeout: float,
     request_audio: bool = False,
+    channel: int = 0,
 ) -> str:
     """Log in, fetch the AES key if needed, and request the live stream.
 
@@ -161,7 +162,7 @@ async def _handshake(
             raise LocalProtocolError("camera did not return a usable AES key")
         aes_key = key
 
-    writer.write(build_frame(stream_op))
+    writer.write(build_frame(stream_op, channel=channel))
     if request_audio:
         writer.write(build_cmd_frame(MSG_MIC_SWITCH, b"\x01"))
     await writer.drain()
@@ -218,6 +219,7 @@ async def stream_local(
     read_timeout: float = READ_TIMEOUT,
     on_key: Callable[[str], None] | None = None,
     request_audio: bool = False,
+    channel: int = 0,
 ) -> AsyncIterator[bytes]:
     """Connect, authenticate and yield raw media frames from a camera on the LAN.
 
@@ -234,7 +236,7 @@ async def stream_local(
     )
     try:
         key = await _handshake(
-            reader, writer, aes_key, stream_op, read_timeout, request_audio
+            reader, writer, aes_key, stream_op, read_timeout, request_audio, channel
         )
         if on_key is not None:
             on_key(key)
