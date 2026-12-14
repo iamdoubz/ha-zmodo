@@ -4,6 +4,31 @@ All notable changes to this integration are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are
 `vYEAR.MONTH.PATCH`.
 
+## [2026.12.1] - 2026-12-14
+
+### Added
+
+- **NVR multi-channel support.** Recorders now get one SD and one HD camera
+  entity per channel, named `CH1 SD`, `CH1 HD` … `CHn HD`, over both the LAN
+  and the cloud. The channel count comes from Zmodo's channels endpoint, then
+  the device's `device_channel` field, then defaults to 1. Tested on an
+  8-channel Zmodo NVR kit. Thanks @sapagurbanov-ops (#30).
+
+### Upgrade notes
+
+- Single-channel cameras are unchanged.
+- On a recorder, the existing SD/HD entities become channel 1 (same unique ID,
+  so history carries over) and are renamed `CH1 SD`/`CH1 HD`. Entities for
+  channels 2 and up are new.
+
+### Developer notes
+
+- `channel` (0-based) is passed through `ZmodoCamera`, `relay.get_live_hub`/
+  `find_live_hub`/`relay_url`, `LiveHub`, `local_stream.stream_local`, and
+  `platform_api.start_live_session` (sent as `channel` only when non-zero).
+  Live hubs are keyed by `(entry_id, serial, quality, channel)`.
+- The relay URL is now `/api/zmodo/live/{entry_id}/{serial}/{quality}/{channel}`.
+
 ## [2026.12.0] - 2026-12-01
 
 Changes since [2026.10.7](https://github.com/iamdoubz/ha-zmodo/releases/tag/v2026.10.7).
@@ -177,6 +202,7 @@ Changes since [2026.10.7](https://github.com/iamdoubz/ha-zmodo/releases/tag/v202
 - Fixed: the notifications switch works without first reading the current
   notification state.
 
+[2026.12.1]: https://github.com/iamdoubz/ha-zmodo/compare/v2026.12.0...v2026.12.1
 [2026.12.0]: https://github.com/iamdoubz/ha-zmodo/compare/v2026.10.7...v2026.12.0
 [2026.10.7]: https://github.com/iamdoubz/ha-zmodo/compare/v2026.10.6...v2026.10.7
 [2026.10.6]: https://github.com/iamdoubz/ha-zmodo/compare/v2026.10.5...v2026.10.6
