@@ -45,10 +45,31 @@ async def async_setup_entry(
 
     entities: list[Camera] = []
     for device in coordinator.data["devices"].values():
-        entities.append(ZmodoCamera(coordinator, entry, device, "sd"))
-        entities.append(ZmodoCamera(coordinator, entry, device, "hd"))
+        channel_count = await _channel_count(coordinator, device)
+        for channel in range(channel_count):
+            entities.append(ZmodoCamera(coordinator, entry, device, "sd", channel, channel_count))
+            entities.append(ZmodoCamera(coordinator, entry, device, "hd", channel, channel_count))
         entities.append(ZmodoAlertCamera(coordinator, entry, device))
     async_add_entities(entities)
+
+
+async def _channel_count(coordinator: ZmodoCoordinator, device: dict[str, Any]) -> int:
+    """How many camera channels a device has (recorders have several).
+
+    Asks the platform channels endpoint (the same one the Channels sensor
+    uses); falls back to the device list's device_channel field, then 1.
+    """
+    try:
+        data = await coordinator.platform.get_device_channels(device["physical_id"])
+        count = int(data.get("channel_count") or 0)
+        if count > 0:
+            return count
+    except Exception:  # noqa: BLE001 - fall back to the device field
+        _LOGGER.debug("Channel lookup failed for %s", device["physical_id"])
+    try:
+        return max(1, int(device.get("device_channel") or 1))
+    except (TypeError, ValueError):
+        return 1
 
 
 def _device_info(device: dict[str, Any]) -> DeviceInfo:
@@ -79,6 +100,8 @@ class ZmodoCamera(CoordinatorEntity, Camera):
         entry: ConfigEntry,
         device: dict[str, Any],
         quality: str = "sd",
+        channel: int = 0,
+        channel_count: int = 1,
     ) -> None:
         CoordinatorEntity.__init__(self, coordinator)
         Camera.__init__(self)
@@ -86,8 +109,11 @@ class ZmodoCamera(CoordinatorEntity, Camera):
         self._initial_device = device
         self._physical_id: str = device["physical_id"]
         self._quality = quality
-        # The SD unique_id matches the old single entity so history carries over.
-        self._attr_unique_id = f"zmodo_camera_{self._physical_id}_{quality}"
+        self._channel = channel
+        self._channel_count = channel_count
+        # Channel 0 keeps the old unique_id so history carries over.
+        suffix = f"_ch{channel}" if channel else ""
+        self._attr_unique_id = f"zmodo_camera_{self._physical_id}{suffix}_{quality}"
         self._snapshot: bytes | None = None
         self._snapshot_at = 0.0
         self._snapshot_lock = asyncio.Lock()
@@ -105,6 +131,8 @@ class ZmodoCamera(CoordinatorEntity, Camera):
     @property
     def name(self) -> str:
         # has_entity_name: HA prefixes the device name ("Living Room SD")
+        if self._channel_count > 1:
+            return f"CH{self._channel + 1} {self._quality.upper()}"
         return self._quality.upper()
 
     @property
@@ -129,7 +157,7 @@ class ZmodoCamera(CoordinatorEntity, Camera):
         } | self._hub_attributes()
 
     def _hub_attributes(self) -> dict[str, Any]:
-        hub = find_live_hub(self.hass, self._entry_id, self._physical_id, self._quality)
+        hub = find_live_hub(self.hass, self._entry_id, self._physical_id, self._quality, self._channel)
         if hub is None:
             return {}
         return {
@@ -144,7 +172,9 @@ class ZmodoCamera(CoordinatorEntity, Camera):
         }
 
     async def stream_source(self) -> str | None:
-        return relay_url(self.hass, self._entry_id, self._physical_id, self._quality)
+        return relay_url(
+            self.hass, self._entry_id, self._physical_id, self._quality, self._channel
+        )
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
@@ -155,7 +185,10 @@ class ZmodoCamera(CoordinatorEntity, Camera):
                 return self._snapshot
             image = await async_get_image(
                 self.hass,
-                relay_url(self.hass, self._entry_id, self._physical_id, self._quality),
+                relay_url(
+                    self.hass, self._entry_id, self._physical_id,
+                    self._quality, self._channel,
+                ),
                 width=width,
                 height=height,
             )

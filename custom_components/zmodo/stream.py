@@ -571,6 +571,7 @@ class LiveHub:
         local_host: str | None = None,
         local_op: int = local_stream.OP_START_HD,
         quality: str = "sd",
+        channel: int = 0,
     ) -> None:
         self._http = session
         self._platform = platform
@@ -583,6 +584,7 @@ class LiveHub:
         self.local_host = local_host
         self.local_op = local_op
         self.quality = quality
+        self.channel = channel
         self.active_source: str | None = None  # "local" or "cloud" while streaming
         self._create_task = create_task or asyncio.get_running_loop().create_task
         # Returns local seconds since midnight (HA's time zone); for diagnostics.
@@ -764,6 +766,7 @@ class LiveHub:
             stream_op=self.local_op,
             on_key=_remember_key,
             request_audio=True,
+            channel=self.channel,
         )
         try:
             await self._consume(frames.__anext__)
@@ -775,7 +778,7 @@ class LiveHub:
         """Run one cloud upstream session until it ends, stalls or lags."""
         self.active_source = "cloud"
         live = await self._platform.start_live_session(
-            self.serial, "hd" if self.quality == "hd" else "ld"
+            self.serial, "hd" if self.quality == "hd" else "ld", self.channel
         )
         session_id = live.get("session", "")
         url = live.get("playlist")

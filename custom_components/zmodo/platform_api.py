@@ -266,16 +266,15 @@ class ZmodoPlatformApi:
             params["before_id"] = before["id"]
         return await self._request("GET", ALERTS_PATH, params=params)
 
-    async def start_live_session(self, serial: str, quality: str = "ld") -> dict[str, Any]:
+    async def start_live_session(self, serial: str, quality: str = "ld", channel: int = 0) -> dict[str, Any]:
         """Open a live session; returns {session, playlist (wss URL), audio, quality}."""
         if quality not in LIVE_QUALITIES:
             raise ValueError(f"quality must be one of {LIVE_QUALITIES}: {quality!r}")
         await self.ensure_token()
-        return await self._request(
-            "POST",
-            LIVE_SESSION_PATH,
-            json_body={"serial": serial, "relayToken": self.relay_token, "quality": quality},
-        )
+        body = {"serial": serial, "relayToken": self.relay_token, "quality": quality}
+        if channel:
+            body["channel"] = channel
+        return await self._request("POST", LIVE_SESSION_PATH, json_body=body)
 
     async def end_live_session(self, session_id: str) -> None:
         """End a live session (what the website does when playback stops)."""
